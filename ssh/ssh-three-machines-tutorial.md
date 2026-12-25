@@ -309,7 +309,7 @@ EOF
 
 #### 3.2.3 防火墙放行 2223（管理员 PowerShell）
 
-规则仅放行局域网/私网及 WSL NAT 网段来源（`LocalSubnet`、`192.168.0.0/16`、`172.16.0.0/12`、`10.0.0.0/8`）；默认使用 `Profile Any` 以防 Windows 将局域网识别为公用网络导致失联（如确认本机仅使用专用网络，可按第 6.4 节收窄至 `Private`）：
+规则采用 `Profile Any` 以同时覆盖归属 `Public` 配置文件的 WSL 虚拟网卡（`vEthernet (WSL)`）与物理网卡，并通过 `RemoteAddress` 白名单仅放行局域网/私网及 WSL NAT 网段来源（`LocalSubnet`、`192.168.0.0/16`、`172.16.0.0/12`、`10.0.0.0/8`）：
 
 ```powershell
 & {
@@ -558,7 +558,7 @@ EOF
 
 #### 3.3.3 防火墙放行 2224（管理员 PowerShell）
 
-规则仅放行局域网/私网来源；**laptop 带出连接公共 Wi-Fi 时建议按第 6.4 节临时关闭 `sshd-2224` 或收窄到专用网络（`Profile Private`）**，并按第 8.3 节在免密验证通过后关闭密码登录：
+规则采用 `Profile Any` 并通过 `RemoteAddress` 白名单仅放行局域网/私网来源；专用网络收窄、外出公共 Wi-Fi 启停见第 6.4 节，关闭密码登录见第 8.3 节：
 
 ```powershell
 & {
@@ -889,7 +889,7 @@ Match Group administrators
 | DisplayName | `OpenSSH 2223` |
 | Enabled | `True` |
 | Direction | `Inbound` |
-| Profile | `Any`（若仅在专用网络使用，见 6.4 改为 `Private`） |
+| Profile | `Any`（覆盖归属 `Public` 配置文件的 WSL 虚拟网卡 `vEthernet (WSL)` 与物理网卡，来源范围由 `RemoteAddress` 约束） |
 | Protocol | `TCP` |
 | Action | `Allow` |
 | LocalPort | `2223` |
@@ -935,13 +935,20 @@ Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -EA 0 | Format-Table Name,Enab
 
 WSL 内的 sshd 监听 `0.0.0.0:2222`，由 Windows 侧通过 WSL IP 访问，无需额外入站防火墙规则。
 
-### 6.4 安全加固建议（专用网络收敛与 laptop 公共 Wi-Fi）
+### 6.4 安全加固策略（私网白名单与 laptop 移动网络管理）
 
-1. **对已有规则补齐私网来源限制**（若此前创建的规则未设 `RemoteAddress`，直接重跑 3.2.3 / 3.3.3 即可原地收敛）。
-2. **专用网络收窄（推荐，尤其适用于 laptop）**：公共 Wi-Fi 同样分配 `192.168.x.x` / `10.x.x.x` 私网地址。在 Windows「设置 → 网络和 Internet」中把家庭/公司网络设为**专用网络**后，可将规则收窄到仅 `Private` 生效（管理员 PowerShell）：
+1. **私网来源白名单（默认基线，3.2.3 / 3.3.3 已内置）**：
+   - 两条入站规则默认均启用 `RemoteAddress` 白名单（`LocalSubnet`、`192.168.0.0/16`、`172.16.0.0/12`、`10.0.0.0/8`）与 `Profile Any`。
+   - **desktop（`sshd-2223`）**：WSL 虚拟网卡 `vEthernet (WSL)` 归属 Windows 的 `Public` 配置文件，规则采用 `Profile Any` 配合私网 `RemoteAddress` 白名单，同时保障 `WSL → desktop` 连通性与来源隔离。
+   - **laptop（`sshd-2224`）**：默认采用同样的 `Profile Any` + 私网白名单；在固定专用网络或外出公共 Wi-Fi 场景下，可配合下方第 2、3 项进一步收紧。
+
+2. **laptop 专用网络收窄（可选）**：公共 Wi-Fi 同样分配 `192.168.x.x` / `10.x.x.x` 私网地址。在 Windows「设置 → 网络和 Internet」中将受信任的家庭/公司网络设为“专用网络”，并通过 `Get-NetConnectionProfile` 确认当前活跃网卡的 `NetworkCategory` 为 `Private` 后，可将 `sshd-2224` 限定为仅在 `Private` 配置文件生效（如需兼容 `Public` 网卡，将 `-Profile` 设回 `Any` 即可）：
 
 ```powershell
-# laptop 执行（desktop 把 sshd-2224 换成 sshd-2223，注意 WSL 虚拟网卡需处于 Private 或保留 Any）
+# 在 laptop 管理员 PowerShell 中核对活跃网卡的 NetworkCategory 为 Private
+Get-NetConnectionProfile | Format-Table Name,InterfaceAlias,NetworkCategory -AutoSize
+
+# 收窄为仅在专用网络放行（切回通用私网策略时改用 -Profile Any）
 Set-NetFirewallRule -Name sshd-2224 -Profile Private
 ```
 
@@ -955,7 +962,7 @@ Disable-NetFirewallRule -Name sshd-2224
 Enable-NetFirewallRule -Name sshd-2224
 ```
 
-4. **关闭密码登录**：三机免密验证通过后，按 **8.3 节**关闭 `PasswordAuthentication`，彻底杜绝局域网或公共 Wi-Fi 下的密码暴力破解。
+4. **关闭密码登录**：三机免密验证通过后，按 **8.3 节**关闭 `PasswordAuthentication`，仅保留 SSH 密钥认证。
 
 ---
 
@@ -1039,7 +1046,7 @@ Host wsl
 说明：
 
 - wsl 与 desktop 的 `~/.ssh/config` 均包含 `Host 192.168.1.32` + `ProxyJump laptop`，用于 Git over SSH 经 laptop 访问 GitLab；laptop 本身可直接访问内网，不需要该跳板项。
-- desktop 与 laptop 的 `Host wsl` 配置了 `HostKeyAlias wsl-local`：WSL 重启后 NAT IP 变化时，SSH 仍按固定别名 `wsl-local` 校验同一把 WSL 主机指纹，既保留防中间人校验，又无需每次换 IP 都重新输入 `yes` 或在 `known_hosts` 堆积旧 IP 记录（首次启用该项后会提示确认一次 `wsl-local` 指纹）。
+- desktop 与 laptop 的 `Host wsl` 通过 `HostKeyAlias wsl-local` 将 WSL 主机指纹固定映射到 `known_hosts` 中的 `wsl-local` 标签：日常连接统一使用别名 `ssh wsl`，SSH 底层按 `wsl-local` 校验同一把主机指纹。WSL 重启更换 NAT IP 后只需更新 `HostName`，即可在保持主机指纹校验的同时避免重复确认指纹和在 `known_hosts` 中累积旧 IP 记录。
 
 ---
 
@@ -1083,6 +1090,11 @@ ssh -o BatchMode=yes wsl hostname
 ```
 
 `BatchMode=yes` 下成功返回主机名且不询问密码，表示密钥免密正常。
+
+说明：
+
+- **执行顺序**：按上述顺序先运行交互式 `ssh <别名> hostname` 并输入 `yes` 将主机指纹录入 `known_hosts`（其中 `Host wsl` 录入在 `wsl-local` 标签下），随后运行 `BatchMode=yes` 验证纯密钥免密。
+- **后量子密钥交换提示**：desktop（OpenSSH 10.x）连接 laptop（Windows 自带 `sshd`）时，客户端会输出 `** WARNING: connection is not using a post-quantum key exchange algorithm.`，表明对端服务端暂未启用后量子密钥交换算法，属正常提示，不影响免密连接。
 
 ### 8.3 关闭密码登录（验证免密成功后执行，推荐）
 

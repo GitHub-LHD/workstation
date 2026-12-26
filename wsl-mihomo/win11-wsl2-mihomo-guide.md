@@ -812,23 +812,36 @@ def empty_state(tz_name):
         "total": {},
         "monthly": {},
         "daily": {},
+        "process_total": {},
         "process_monthly": {},
+        "process_daily": {},
     }
 
 
 def load_state(path, tz_name):
     if not os.path.isfile(path):
-        return empty_state(tz_name)
+        return empty_state(tz_name), False
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
             raise ValueError("root JSON is not an object")
-        for k in ("total", "monthly", "daily", "process_monthly"):
+        had_pd = isinstance(data.get("process_daily"), dict)
+        had_pt = isinstance(data.get("process_total"), dict)
+        for k in ("total", "monthly", "daily", "process_total", "process_monthly", "process_daily"):
             if not isinstance(data.get(k), dict):
                 data[k] = {}
+        data["process_monthly"], mig_m = normalize_process_periods(data["process_monthly"])
+        data["process_daily"], mig_d = normalize_process_periods(data["process_daily"])
+        data["process_total"], mig_t = normalize_process_bucket(data["process_total"])
+        backfilled_pt = False
+        if (not had_pt or not data["process_total"]) and data["process_monthly"]:
+            for mb in data["process_monthly"].values():
+                for k, v in mb.items():
+                    add_bytes(data["process_total"], k, int(v.get("up", 0)), int(v.get("down", 0)))
+            backfilled_pt = bool(data["process_total"])
         data["tz"] = tz_name
-        return data
+        return data, (mig_m or mig_d or mig_t or backfilled_pt or (not had_pd) or (not had_pt))
     except Exception as e:
         backup = f"{path}.corrupt.{int(time.time())}"
         try:
@@ -836,7 +849,7 @@ def load_state(path, tz_name):
             sys.stderr.write(f"[mihomo-trafficd] WARN: corrupt state backed up to {backup}: {e}\n")
         except OSError:
             sys.stderr.write(f"[mihomo-trafficd] WARN: failed to load {path}: {e}\n")
-        return empty_state(tz_name)
+        return empty_state(tz_name), False
 
 
 def save_state(path, state):
@@ -859,17 +872,89 @@ def add_bytes(bucket, key, up, down):
     rec["down"] = int(rec.get("down", 0)) + down
 
 
+SEMVER_BIN_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
+
+
+def canonicalize_proc_name(proc, proc_path=""):
+    p = (proc_path or "").strip().replace("\\", "/")
+    base = (proc or "").strip() or (os.path.basename(p) if p else "")
+
+    if p:
+        if "/.local/share/claude/" in p or "/.claude/" in p:
+            return "claude"
+        if "/.grok/" in p:
+            return "grok"
+        if "/.vscode-server/" in p or "/.vscode-remote-containers/" in p:
+            return "vscode-server"
+        if "/.qoder-cn/" in p:
+            return "qoderclicn"
+        if "/.qoder/" in p:
+            return "qodercli"
+        if "/@openai/codex" in p or "/codex-linux-" in p:
+            return "codex"
+        if "/git-core/git-" in p:
+            return "git"
+        if p.startswith("/opt/google/chrome/"):
+            return "chrome"
+
+    if base:
+        if SEMVER_BIN_RE.match(base):
+            return "claude"
+        if base == "agent-host" or base.startswith("agent-host-"):
+            return "grok"
+        if base.startswith("qoderclicn-"):
+            return "qoderclicn"
+        if base.startswith("qodercli-"):
+            return "qodercli"
+        if base.startswith("git-remote-") or base in ("git-http-fetch", "git-http-push"):
+            return "git"
+        return base
+
+    return ""
+
+
 def extract_proc_label(meta):
-    proc = (meta.get("process") or "").strip()
-    if proc:
-        return proc
-    proc_path = (meta.get("processPath") or "").strip()
-    if proc_path:
-        base = os.path.basename(proc_path)
-        if base:
-            return base
+    label = canonicalize_proc_name(meta.get("process"), meta.get("processPath"))
+    if label:
+        return label
     inbound = (meta.get("inboundName") or "").strip()
     return inbound or "unknown"
+
+
+def normalize_process_bucket(bucket):
+    migrated = False
+    if not isinstance(bucket, dict):
+        return {}, True
+    new_bucket = {}
+    for key, val in bucket.items():
+        if not isinstance(val, dict):
+            migrated = True
+            continue
+        u = int(val.get("up", 0))
+        d = int(val.get("down", 0))
+        if ":" in key:
+            node, raw_proc = key.rsplit(":", 1)
+            canon = canonicalize_proc_name(raw_proc) or raw_proc or "unknown"
+            new_key = f"{node}:{canon}"
+        else:
+            new_key = canonicalize_proc_name(key) or key or "unknown"
+        if new_key != key or new_key in new_bucket:
+            migrated = True
+        add_bytes(new_bucket, new_key, u, d)
+    return new_bucket, migrated
+
+
+def normalize_process_periods(periods):
+    migrated = False
+    if not isinstance(periods, dict):
+        return {}, True
+    out = {}
+    for period_key, bucket in periods.items():
+        new_bucket, mig = normalize_process_bucket(bucket)
+        if mig:
+            migrated = True
+        out[period_key] = new_bucket
+    return out, migrated
 
 
 def close_conn(conn):
@@ -884,8 +969,8 @@ def close_conn(conn):
 def main():
     global flush_requested
     tz = resolve_tz(TRAFFIC_TZ_NAME)
-    state = load_state(STATE_FILE, TRAFFIC_TZ_NAME)
-    if not os.path.exists(STATE_FILE):
+    state, migrated = load_state(STATE_FILE, TRAFFIC_TZ_NAME)
+    if migrated or not os.path.exists(STATE_FILE):
         save_state(STATE_FILE, state)
 
     seen = {}  # proxy conn_id -> (last_up, last_down)
@@ -949,7 +1034,10 @@ def main():
                     add_bytes(state["monthly"].setdefault(month_key, {}), node, du, dd)
                     add_bytes(state["daily"].setdefault(day_key, {}), node, du, dd)
                     proc = extract_proc_label(c.get("metadata") or {})
-                    add_bytes(state["process_monthly"].setdefault(month_key, {}), f"{node}:{proc}", du, dd)
+                    proc_key = f"{node}:{proc}"
+                    add_bytes(state["process_total"], proc_key, du, dd)
+                    add_bytes(state["process_monthly"].setdefault(month_key, {}), proc_key, du, dd)
+                    add_bytes(state["process_daily"].setdefault(day_key, {}), proc_key, du, dd)
                     dirty = True
 
             if len(seen) != len(active_proxy_ids):
@@ -1025,6 +1113,79 @@ CTRL_PORT = int(os.environ.get("MIHOMO_CTRL_PORT", "29090"))
 STATE_FILE = os.environ.get("MIHOMO_TRAFFIC_FILE", "/var/lib/mihomo-traffic/stats.json")
 DEFAULT_TZ = os.environ.get("MIHOMO_TRAFFIC_TZ", "Asia/Shanghai")
 NON_PROXY_NODES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", ""}
+SEMVER_BIN_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
+PROC_DISPLAY_ALIASES = {
+    "node": "npm/nodejs",
+}
+
+
+def canonicalize_proc_name(proc, proc_path=""):
+    p = (proc_path or "").strip().replace("\\", "/")
+    base = (proc or "").strip() or (os.path.basename(p) if p else "")
+
+    if p:
+        if "/.local/share/claude/" in p or "/.claude/" in p:
+            return "claude"
+        if "/.grok/" in p:
+            return "grok"
+        if "/.vscode-server/" in p or "/.vscode-remote-containers/" in p:
+            return "vscode-server"
+        if "/.qoder-cn/" in p:
+            return "qoderclicn"
+        if "/.qoder/" in p:
+            return "qodercli"
+        if "/@openai/codex" in p or "/codex-linux-" in p:
+            return "codex"
+        if "/git-core/git-" in p:
+            return "git"
+        if p.startswith("/opt/google/chrome/"):
+            return "chrome"
+
+    if base:
+        if SEMVER_BIN_RE.match(base):
+            return "claude"
+        if base == "agent-host" or base.startswith("agent-host-"):
+            return "grok"
+        if base.startswith("qoderclicn-"):
+            return "qoderclicn"
+        if base.startswith("qodercli-"):
+            return "qodercli"
+        if base.startswith("git-remote-") or base in ("git-http-fetch", "git-http-push"):
+            return "git"
+        return base
+
+    return ""
+
+
+def extract_proc_label(meta):
+    label = canonicalize_proc_name(meta.get("process"), meta.get("processPath"))
+    if label:
+        return label
+    inbound = (meta.get("inboundName") or "").strip()
+    return inbound or "unknown"
+
+
+def format_proc_display(proc, proc_path=""):
+    canon = canonicalize_proc_name(proc, proc_path) or "unknown"
+    return PROC_DISPLAY_ALIASES.get(canon, canon)
+
+
+def format_process_bucket(bucket):
+    merged = {}
+    for key, val in (bucket or {}).items():
+        if not isinstance(val, dict):
+            continue
+        u = int(val.get("up", 0))
+        d = int(val.get("down", 0))
+        if ":" in key:
+            node, raw_proc = key.rsplit(":", 1)
+            disp_key = f"{node}:{format_proc_display(raw_proc)}"
+        else:
+            disp_key = format_proc_display(key)
+        rec = merged.setdefault(disp_key, {"up": 0, "down": 0})
+        rec["up"] += u
+        rec["down"] += d
+    return merged
 
 
 def resolve_tz(tz_name):
@@ -1077,14 +1238,66 @@ def read_secret(path):
 
 def print_usage():
     print(
-        "用法: mihomo-traffic [参数]\n"
-        "  mihomo-traffic              查看今日/本月/按进程/历史累计代理流量\n"
-        "  mihomo-traffic YYYY-MM      查看指定月份 (如 2026-12)\n"
-        "  mihomo-traffic YYYY-MM-DD   查看指定日期 (如 2026-12-23)\n"
-        "  mihomo-traffic live         一眼查看当前活跃连接 (按节点汇总，含 DIRECT)\n"
-        "  mihomo-traffic live -v      查看当前活跃连接及各节点明细\n"
-        "  mihomo-traffic -h | --help  显示帮助"
+        "用法: mihomo-traffic [范围] [-v|--verbose]\n"
+        "  mihomo-traffic                 查看今日各节点代理流量\n"
+        "  mihomo-traffic YYYY-MM-DD      查看指定日期各节点代理流量 (如 2026-12-26)\n"
+        "  mihomo-traffic YYYY-MM         查看指定月份各节点代理流量 (如 2026-12)\n"
+        "  mihomo-traffic YYYY            查看指定年份各节点代理流量 (如 2026)\n"
+        "  mihomo-traffic total           查看历史累计各节点代理流量\n"
+        "  mihomo-traffic live [-v]       查看当前活跃连接\n"
+        "  -v, --verbose                  附带按进程明细 (live 下含目标连接明细)\n"
+        "  -h, --help                     显示帮助"
     )
+
+
+def sum_period_buckets(periods, prefix=""):
+    merged = {}
+    if not isinstance(periods, dict):
+        return merged
+    for pk, bucket in periods.items():
+        if prefix and not str(pk).startswith(prefix):
+            continue
+        if not isinstance(bucket, dict):
+            continue
+        for k, v in bucket.items():
+            if not isinstance(v, dict):
+                continue
+            rec = merged.setdefault(k, {"up": 0, "down": 0})
+            rec["up"] += int(v.get("up", 0))
+            rec["down"] += int(v.get("down", 0))
+    return merged
+
+
+def parse_conn_age(start_str, now_utc):
+    s = (start_str or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        s = re.sub(r"\.(\d{6})\d+", r".\1", s)
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, (now_utc - dt.astimezone(datetime.timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
+def fmt_age(sec):
+    if sec is None:
+        return "-"
+    total_s = max(0, int(sec))
+    if total_s < 60:
+        return f"{total_s}s"
+    if total_s < 3600:
+        m, s = divmod(total_s, 60)
+        return f"{m}m{s:02d}s"
+    if total_s < 86400:
+        h, rem = divmod(total_s, 3600)
+        return f"{h}h{rem // 60:02d}m"
+    d, rem = divmod(total_s, 86400)
+    return f"{d}d{rem // 3600:02d}h"
 
 
 def print_table(title, bucket):
@@ -1141,80 +1354,159 @@ def show_live(detail=False):
 
     data = json.loads(body)
     conns = data.get("connections") or []
-    print(f"\n=== 当前活跃连接（按节点汇总，共 {len(conns)} 条） ===")
+    print(f"\n=== 当前活跃连接 · 按节点汇总 (共 {len(conns)} 条) ===")
     if not conns:
         print("  (当前无活跃连接)")
         return
 
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
     agg = defaultdict(lambda: [0, 0, 0])  # node -> [up, down, count]
-    details = defaultdict(list)
+    node_procs = defaultdict(set)         # node -> {proc}
+    proc_agg = defaultdict(lambda: [0, 0, 0])  # (node, proc) -> [up, down, count]
+    target_agg = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, None]))  # node -> (proc, target) -> [up, down, cnt, max_age]
+
     for c in conns:
         chains = c.get("chains") or ["UNKNOWN"]
         node = chains[0]
         u = int(c.get("upload") or 0)
         d = int(c.get("download") or 0)
+        meta = c.get("metadata") or {}
+        proc = format_proc_display(extract_proc_label(meta))
+
         agg[node][0] += u
         agg[node][1] += d
         agg[node][2] += 1
+        node_procs[node].add(proc)
+
         if detail:
-            meta = c.get("metadata") or {}
-            proc = (meta.get("process") or "").strip() or (meta.get("inboundName") or "unknown")
-            host = meta.get("host") or meta.get("destinationIP") or "?"
-            port = meta.get("destinationPort") or ""
-            target = f"{host}:{port}" if port else host
-            details[node].append((u + d, proc, target, u, d))
+            proc_agg[(node, proc)][0] += u
+            proc_agg[(node, proc)][1] += d
+            proc_agg[(node, proc)][2] += 1
+
+            host = (meta.get("host") or meta.get("destinationIP") or "?").strip()
+            port = str(meta.get("destinationPort") or "").strip()
+            if ":" in host and port and not host.startswith("["):
+                target = f"[{host}]:{port}"
+            else:
+                target = f"{host}:{port}" if port else host
+
+            age = parse_conn_age(c.get("start"), now_utc)
+            slot = target_agg[node][(proc, target)]
+            slot[0] += u
+            slot[1] += d
+            slot[2] += 1
+            if age is not None and (slot[3] is None or age > slot[3]):
+                slot[3] = age
+
+    sorted_nodes = sorted(
+        agg.keys(),
+        key=lambda n: (n in NON_PROXY_NODES, -(agg[n][0] + agg[n][1]), n),
+    )
 
     node_w = max(22, max(disp_width(n) for n in agg) + 2)
     print(
         f"  {pad_left('节点', node_w)} "
-        f"{pad_right('连接数', 6)} "
+        f"{pad_right('连接数', 8)} "
+        f"{pad_right('进程数', 8)} "
         f"{pad_right('上传', 12)} "
         f"{pad_right('下载', 12)} "
         f"{pad_right('合计', 12)}"
     )
-    sep = "  " + "-" * (node_w + 1 + 6 + 1 + 12 + 1 + 12 + 1 + 12)
+    sep = "  " + "-" * (node_w + 1 + 8 + 1 + 8 + 1 + 12 + 1 + 12 + 1 + 12)
     print(sep)
     proxy_u = proxy_d = proxy_cnt = 0
     all_u = all_d = all_cnt = 0
-    for node, (u, d, cnt) in sorted(agg.items(), key=lambda x: x[1][0] + x[1][1], reverse=True):
+    proxy_procs = set()
+    all_procs = set()
+    for node in sorted_nodes:
+        u, d, cnt = agg[node]
+        p_set = node_procs[node]
         all_u += u
         all_d += d
         all_cnt += cnt
+        all_procs |= p_set
         if node not in NON_PROXY_NODES:
             proxy_u += u
             proxy_d += d
             proxy_cnt += cnt
+            proxy_procs |= p_set
         print(
             f"  {pad_left(node, node_w)} "
-            f"{pad_right(str(cnt), 6)} "
+            f"{pad_right(str(cnt), 8)} "
+            f"{pad_right(str(len(p_set)), 8)} "
             f"{pad_right(fmt(u), 12)} "
             f"{pad_right(fmt(d), 12)} "
             f"{pad_right(fmt(u + d), 12)}"
         )
     print(sep)
     print(
-        f"  {pad_left('仅代理节点小计', node_w)} "
-        f"{pad_right(str(proxy_cnt), 6)} "
+        f"  {pad_left('代理节点小计', node_w)} "
+        f"{pad_right(str(proxy_cnt), 8)} "
+        f"{pad_right(str(len(proxy_procs)), 8)} "
         f"{pad_right(fmt(proxy_u), 12)} "
         f"{pad_right(fmt(proxy_d), 12)} "
         f"{pad_right(fmt(proxy_u + proxy_d), 12)}"
     )
     print(
         f"  {pad_left('全部连接合计', node_w)} "
-        f"{pad_right(str(all_cnt), 6)} "
+        f"{pad_right(str(all_cnt), 8)} "
+        f"{pad_right(str(len(all_procs)), 8)} "
         f"{pad_right(fmt(all_u), 12)} "
         f"{pad_right(fmt(all_d), 12)} "
         f"{pad_right(fmt(all_u + all_d), 12)}"
     )
 
     if detail:
-        for node, items in sorted(details.items(), key=lambda x: sum(i[0] for i in x[1]), reverse=True):
-            print(f"\n  [{node}] 明细 (最多显示前 15 条):")
-            for _, proc, target, u, d in sorted(items, key=lambda x: x[0], reverse=True)[:15]:
-                print(f"    - {pad_left(proc, 14)} {pad_left(target, 34)} ↑{pad_right(fmt(u), 10)}  ↓{pad_right(fmt(d), 10)}")
+        print("\n=== 当前活跃连接 · 按进程汇总 (节点:进程) ===")
+        proc_name_w = max(26, max(disp_width(f"{n}:{p}") for (n, p) in proc_agg) + 2)
+        print(
+            f"  {pad_left('名称', proc_name_w)} "
+            f"{pad_right('连接数', 8)} "
+            f"{pad_right('上传', 12)} "
+            f"{pad_right('下载', 12)} "
+            f"{pad_right('合计', 12)}"
+        )
+        p_sep = "  " + "-" * (proc_name_w + 1 + 8 + 1 + 12 + 1 + 12 + 1 + 12)
+        print(p_sep)
+        sorted_procs = sorted(
+            proc_agg.items(),
+            key=lambda kv: (kv[0][0] in NON_PROXY_NODES, -(kv[1][0] + kv[1][1]), kv[0][0], kv[0][1]),
+        )
+        for (node, proc), (u, d, cnt) in sorted_procs:
+            print(
+                f"  {pad_left(f'{node}:{proc}', proc_name_w)} "
+                f"{pad_right(str(cnt), 8)} "
+                f"{pad_right(fmt(u), 12)} "
+                f"{pad_right(fmt(d), 12)} "
+                f"{pad_right(fmt(u + d), 12)}"
+            )
+
+        print("\n=== 当前活跃连接 · 目标明细 (同进程同目标自动合并) ===")
+        proc_w = max(14, max((disp_width(p) for n in sorted_nodes for (p, _) in target_agg[n]), default=14) + 2)
+        tgt_w = max(32, min(52, max((disp_width(t) for n in sorted_nodes for (_, t) in target_agg[n]), default=32) + 2))
+        for idx, node in enumerate(sorted_nodes):
+            if idx > 0:
+                print()
+            print(f"  [{node}]")
+            items = sorted(
+                target_agg[node].items(),
+                key=lambda kv: (-(kv[1][0] + kv[1][1]), -kv[1][2], kv[0][0], kv[0][1]),
+            )
+            for (proc, target), (u, d, cnt, max_age) in items[:20]:
+                t_disp = target if disp_width(target) <= tgt_w - 1 else (target[: tgt_w - 4] + "...")
+                print(
+                    f"    {pad_left(proc, proc_w)} "
+                    f"{pad_left(t_disp, tgt_w)} "
+                    f"{pad_right(f'x{cnt}', 4)} "
+                    f"{pad_right(fmt_age(max_age), 8)}   "
+                    f"↑{pad_right(fmt(u), 10)}   "
+                    f"↓{pad_right(fmt(d), 10)}"
+                )
+            if len(items) > 20:
+                print(f"    ... 另有 {len(items) - 20} 个目标已省略")
 
 
-def show_stats(target_day=None, target_month=None):
+def show_stats(scope="today", target=None, verbose=False):
     if not os.path.isfile(STATE_FILE):
         print(f"尚未生成统计文件：{STATE_FILE}（请确认 mihomo-trafficd 服务已运行）", file=sys.stderr)
         sys.exit(1)
@@ -1228,34 +1520,101 @@ def show_stats(target_day=None, target_month=None):
 
     tz_name = data.get("tz") or DEFAULT_TZ
     now = datetime.datetime.now(resolve_tz(tz_name))
-    day_key = target_day or now.strftime("%Y-%m-%d")
-    month_key = target_month or now.strftime("%Y-%m")
 
-    if target_day:
-        print_table(f"指定日期 ({day_key}, {tz_name}) 各节点代理流量", data.get("daily", {}).get(day_key, {}))
+    if scope == "total":
+        print_table("历史累计各节点代理流量", data.get("total", {}))
+        if verbose:
+            proc_total = data.get("process_total")
+            if not proc_total:
+                proc_total = sum_period_buckets(data.get("process_monthly", {}))
+            print_table("历史累计按进程明细 (节点:进程)", format_process_bucket(proc_total))
         return
 
-    print_table(f"今日 ({day_key}, {tz_name}) 各节点代理流量", data.get("daily", {}).get(day_key, {}))
-    print_table(f"本月 ({month_key}, {tz_name}) 各节点代理流量", data.get("monthly", {}).get(month_key, {}))
-    print_table(f"本月 ({month_key}, {tz_name}) 按进程明细 (节点:进程)", data.get("process_monthly", {}).get(month_key, {}))
-    print_table("历史累计各节点代理流量", data.get("total", {}))
+    if scope == "today":
+        day_key = now.strftime("%Y-%m-%d")
+        title_prefix = f"今日 ({day_key}, {tz_name})"
+        node_bucket = data.get("daily", {}).get(day_key, {})
+        proc_bucket = data.get("process_daily", {}).get(day_key, {})
+    elif scope == "day":
+        title_prefix = f"指定日期 ({target}, {tz_name})"
+        node_bucket = data.get("daily", {}).get(target, {})
+        proc_bucket = data.get("process_daily", {}).get(target, {})
+    elif scope == "month":
+        title_prefix = f"指定月份 ({target}, {tz_name})"
+        node_bucket = data.get("monthly", {}).get(target, {})
+        proc_bucket = data.get("process_monthly", {}).get(target, {})
+    elif scope == "year":
+        title_prefix = f"{target} 年 ({tz_name})"
+        node_bucket = sum_period_buckets(data.get("monthly", {}), f"{target}-")
+        proc_bucket = sum_period_buckets(data.get("process_monthly", {}), f"{target}-")
+    else:
+        raise ValueError(f"unknown scope: {scope}")
+
+    print_table(f"{title_prefix} 各节点代理流量", node_bucket)
+    if verbose:
+        print_table(f"{title_prefix} 按进程明细 (节点:进程)", format_process_bucket(proc_bucket))
 
 
 def main():
     args = sys.argv[1:]
-    if not args:
-        show_stats()
-    elif args[0] in ("-h", "--help"):
+    verbose = False
+    live_flag = False
+    pos = []
+
+    for a in args:
+        if a in ("-h", "--help"):
+            print_usage()
+            return
+        if a in ("-v", "--verbose", "--detail"):
+            verbose = True
+        elif a in ("-l", "--live"):
+            live_flag = True
+        elif a in ("-lv", "-vl"):
+            live_flag = True
+            verbose = True
+        elif a.startswith("-"):
+            print(f"未知选项: {a}\n", file=sys.stderr)
+            print_usage()
+            sys.exit(2)
+        else:
+            pos.append(a)
+
+    if len(pos) > 1:
+        print(f"参数过多: {' '.join(pos)}\n", file=sys.stderr)
         print_usage()
-    elif args[0] in ("live", "-l", "--live"):
-        detail = any(a in ("-v", "--detail") for a in args[1:])
-        show_live(detail=detail)
-    elif re.match(r"^\d{4}-\d{2}-\d{2}$", args[0]):
-        show_stats(target_day=args[0])
-    elif re.match(r"^\d{4}-\d{2}$", args[0]):
-        show_stats(target_month=args[0])
+        sys.exit(2)
+
+    if live_flag:
+        if pos and pos[0] != "live":
+            print(f"live 模式不能与范围参数 '{pos[0]}' 同时使用\n", file=sys.stderr)
+            print_usage()
+            sys.exit(2)
+        show_live(detail=verbose)
+        return
+
+    if not pos:
+        show_stats(scope="today", verbose=verbose)
+    elif pos[0] == "live":
+        show_live(detail=verbose)
+    elif pos[0] == "total":
+        show_stats(scope="total", verbose=verbose)
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", pos[0]):
+        try:
+            datetime.date.fromisoformat(pos[0])
+        except ValueError:
+            print(f"无效日期: {pos[0]}\n", file=sys.stderr)
+            sys.exit(2)
+        show_stats(scope="day", target=pos[0], verbose=verbose)
+    elif re.fullmatch(r"\d{4}-\d{2}", pos[0]):
+        mon = int(pos[0][5:7])
+        if not (1 <= mon <= 12):
+            print(f"无效月份: {pos[0]}\n", file=sys.stderr)
+            sys.exit(2)
+        show_stats(scope="month", target=pos[0], verbose=verbose)
+    elif re.fullmatch(r"\d{4}", pos[0]):
+        show_stats(scope="year", target=pos[0], verbose=verbose)
     else:
-        print(f"未知参数: {' '.join(args)}\n", file=sys.stderr)
+        print(f"未知参数: {pos[0]}\n", file=sys.stderr)
         print_usage()
         sys.exit(2)
 
@@ -1311,11 +1670,13 @@ sudo systemctl enable --now mihomo-trafficd
 #### 4. 日常查询速查与误差说明
 | 命令 | 作用 |
 | :--- | :--- |
-| `mihomo-traffic` | 查看今日、本月、本月按进程明细与历史累计代理流量 |
-| `mihomo-traffic 2026-12` | 查看指定月份（`YYYY-MM`）流量与进程明细 |
-| `mihomo-traffic 2026-12-23` | 查看指定日期（`YYYY-MM-DD`）各节点流量 |
-| `mihomo-traffic live`（或 `-l`） | 一眼查看当前活跃连接（按节点汇总，含 `DIRECT` 与代理小计） |
-| `mihomo-traffic live -v` | 查看当前活跃连接汇总，以及每个节点下前 15 条高流量连接明细 |
+| `mihomo-traffic [-v]` | 查看今日各节点代理流量（加 `-v` / `--verbose` 附带今日按进程明细） |
+| `mihomo-traffic 2026-12-26 [-v]` | 查看指定日期（`YYYY-MM-DD`）各节点代理流量（加 `-v` 附带按进程明细） |
+| `mihomo-traffic 2026-12 [-v]` | 查看指定月份（`YYYY-MM`）各节点代理流量（加 `-v` 附带按进程明细） |
+| `mihomo-traffic 2026 [-v]` | 查看指定年份（`YYYY`）各节点代理流量（加 `-v` 附带按进程明细） |
+| `mihomo-traffic total [-v]` | 查看历史累计各节点代理流量（加 `-v` 附带历史累计按进程明细） |
+| `mihomo-traffic live`（或 `-l`） | 一眼查看当前活跃连接按节点汇总（含连接数、进程数、`DIRECT` 与代理节点小计） |
+| `mihomo-traffic live -v` | 查看当前活跃连接的节点汇总、按进程汇总，以及按同进程同目标自动合并的连接明细（含持续时长） |
 | `sudo systemctl reload mihomo-trafficd` | 不重启服务，立即将内存增量写入 `/var/lib/mihomo-traffic/stats.json` |
 
 * **误差说明**：本地采集的是解密后的应用层载荷字节，通常比节点服务商后台少约 **5%–15%**（协议封装、TCP/IP 报头及极短连接轮询间隙开销），且部分服务商按倍率计费；适合盯日/月趋势和定位偷跑进程，最终套餐额度请以服务商后台为准。

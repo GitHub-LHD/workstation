@@ -445,6 +445,11 @@ tun:
   auto-route: true
   auto-detect-interface: true
   strict-route: true
+  # RFC 1918 私网流量直接走内核 eth0 绕过 utun-wsl，保留 198.18.0.0/15 Fake-IP 池走 TUN
+  route-exclude-address:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
   dns-hijack:
     - any:53
     - tcp://any:53
@@ -873,6 +878,7 @@ def add_bytes(bucket, key, up, down):
 
 
 SEMVER_BIN_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
+AGY_OLD_BIN_RE = re.compile(r"^agy(?:\.\d+\.old)?(?:\s+\(deleted\))?$")
 
 
 def canonicalize_proc_name(proc, proc_path=""):
@@ -900,6 +906,8 @@ def canonicalize_proc_name(proc, proc_path=""):
     if base:
         if SEMVER_BIN_RE.match(base):
             return "claude"
+        if AGY_OLD_BIN_RE.match(base):
+            return "agy"
         if base == "agent-host" or base.startswith("agent-host-"):
             return "grok"
         if base.startswith("qoderclicn-"):
@@ -1114,6 +1122,7 @@ STATE_FILE = os.environ.get("MIHOMO_TRAFFIC_FILE", "/var/lib/mihomo-traffic/stat
 DEFAULT_TZ = os.environ.get("MIHOMO_TRAFFIC_TZ", "Asia/Shanghai")
 NON_PROXY_NODES = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", ""}
 SEMVER_BIN_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
+AGY_OLD_BIN_RE = re.compile(r"^agy(?:\.\d+\.old)?(?:\s+\(deleted\))?$")
 PROC_DISPLAY_ALIASES = {
     "node": "npm/nodejs",
 }
@@ -1144,6 +1153,8 @@ def canonicalize_proc_name(proc, proc_path=""):
     if base:
         if SEMVER_BIN_RE.match(base):
             return "claude"
+        if AGY_OLD_BIN_RE.match(base):
+            return "agy"
         if base == "agent-host" or base.startswith("agent-host-"):
             return "grok"
         if base.startswith("qoderclicn-"):
